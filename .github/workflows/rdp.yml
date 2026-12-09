@@ -67,6 +67,7 @@ jobs:
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "SecurityLayer" -Value 1 -Force
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "MinEncryptionLevel" -Value 2 -Force
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "fPromptForPassword" -Value 0 -Force
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "PortNumber" -Value 3389 -Force
           
@@ -102,9 +103,11 @@ jobs:
         shell: pwsh
         run: |
           secedit /export /cfg C:\secpol.cfg
-          (Get-Content C:\secpol.cfg).replace("PasswordComplexity = 1", "PasswordComplexity = 0").replace("MinimumPasswordLength = 8", "MinimumPasswordLength = 0") | Set-Content C:\secpol.cfg
+          $cfgText = (Get-Content C:\secpol.cfg -Raw) -replace "PasswordComplexity = 1", "PasswordComplexity = 0" -replace "MinimumPasswordLength = \d+", "MinimumPasswordLength = 0" -replace "LockoutBadCount = \d+", "LockoutBadCount = 0"
+          Set-Content -Path C:\secpol.cfg -Value $cfgText
           secedit /configure /db C:\windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY
           Remove-Item -Force C:\secpol.cfg -ErrorAction SilentlyContinue
+          cmd.exe /c "net accounts /lockoutthreshold:0 /maxpwage:unlimited"
 
           cmd.exe /c "net user Fazah Fazah@123 /add /expires:never /active:yes"
           cmd.exe /c "net localgroup Administrators Fazah /add"
@@ -521,7 +524,7 @@ jobs:
           echo "[+] Installing XFCE Desktop & XRDP with Xorg driver for $TARGET_OS..."
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            xfce4 xfce4-terminal xrdp xorgxrdp dbus-x11 x11-xserver-utils python3-tk curl wget nano
+            xfce4 xfce4-terminal xrdp xorgxrdp xserver-xorg-core dbus-x11 x11-xserver-utils python3-tk curl wget nano
           
           echo "runner:Fazah@123" | sudo chpasswd
           echo "root:Fazah@123" | sudo chpasswd
@@ -544,8 +547,8 @@ jobs:
           chmod +x /home/runner/.xsession
           sudo chown runner:runner /home/runner/.xsession
           
-          # Overwrite /etc/xrdp/startwm.sh to guarantee clean DBus session and prevent session crash
-          cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
+          # Overwrite /etc/xrdp/startwm.sh (strip leading spaces so #!/bin/sh shebang works!)
+          cat << 'EOF' | sed 's/^[ \t]*//' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           if [ -r /etc/default/locale ]; then
             . /etc/default/locale
@@ -556,10 +559,18 @@ jobs:
           exec dbus-launch --exit-with-session startxfce4
           EOF
           sudo chmod +x /etc/xrdp/startwm.sh
+          cp /etc/xrdp/startwm.sh /home/runner/.xsession
+          chmod +x /home/runner/.xsession
+          sudo chown runner:runner /home/runner/.xsession
           
-          # Configure auto-login in XRDP for runner so user connects directly without grey login window!
+          # Configure XRDP with TLS 1.2/1.3 negotiate (prevents 0x1104) + auto-login for runner
+          sudo sed -i 's/^security_layer=.*/security_layer=negotiate/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^ssl_protocols=.*/ssl_protocols=TLSv1.2, TLSv1.3/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^autorun=.*/autorun=Xorg/' /etc/xrdp/xrdp.ini
           sudo sed -i '/^\[Xorg\]/,/^\[/ s/^username=.*/username=runner/' /etc/xrdp/xrdp.ini
           sudo sed -i '/^\[Xorg\]/,/^\[/ s/^password=.*/password=Fazah@123/' /etc/xrdp/xrdp.ini
+          sudo systemctl restart xrdp-sesman xrdp 2>/dev/null || true
 
       - name: Setup GUI Custom Themes and Apps
         if: "endsWith(inputs.windows_version, '-gui') || endsWith(inputs.windows_version, '-gui-ai')"
@@ -663,7 +674,7 @@ jobs:
           echo "[+] Preparing Horus OS Sandstorm Live Environment..."
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            qemu-system-x86 qemu-system-modules-spice qemu-utils xrdp curl aria2
+            qemu-system-x86 qemu-system-modules-spice qemu-utils xrdp xorgxrdp xserver-xorg-core dbus-x11 x11-xserver-utils tigervnc-viewer openbox curl aria2
           
           mkdir -p /home/runner/iso
           ISO_PATH="/home/runner/iso/HorusOS.iso"
@@ -724,7 +735,7 @@ jobs:
           # Install QEMU as a persistent systemd service so GitHub Actions step exit can NEVER kill it
           cat << EOF | sed 's/^[ \t]*//' | sudo tee /usr/local/bin/start-horus-qemu.sh > /dev/null
           #!/bin/bash
-          exec /usr/bin/nice -n -10 /usr/bin/qemu-system-x86_64 $KVM_OPT -m $QEMU_MEM -smp cpus=$HOST_CPUS,cores=$HOST_CPUS,threads=1 -vga qxl -vnc [::1]:0,share=force-shared -cdrom "$ISO_PATH" -drive file=/home/runner/disk.qcow2,format=qcow2,if=virtio,cache=unsafe,aio=threads -boot d -netdev user,id=net0,dns=1.1.1.1 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56 -usb -device usb-tablet
+          exec /usr/bin/nice -n -10 /usr/bin/qemu-system-x86_64 $KVM_OPT -m $QEMU_MEM -smp cpus=$HOST_CPUS,cores=$HOST_CPUS,threads=1 -vga qxl -vnc 127.0.0.1:0,share=force-shared -cdrom "$ISO_PATH" -drive file=/home/runner/disk.qcow2,format=qcow2,if=virtio,cache=unsafe,aio=threads -boot d -netdev user,id=net0,dns=1.1.1.1 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56 -usb -device usb-tablet
           EOF
           sudo chmod +x /usr/local/bin/start-horus-qemu.sh
           
@@ -767,11 +778,31 @@ jobs:
             exit 1
           fi
           
-          # Verify live RFB 3.3 handshake on [::1]:5900 before exposing XRDP
-          python3 -c "import socket; s = socket.create_connection(('::1', 5900), timeout=5); b = s.recv(12); s.sendall(b'RFB 003.003\n'); sec = int.from_bytes(s.recv(4), 'big'); s.close(); print('[+] RFB Handshake verified on [::1]:5900:', b, 'sec_type:', sec); assert sec == 1"
+          # Verify live RFB 3.3 handshake on 127.0.0.1:5900 before exposing XRDP
+          python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 5900), timeout=5); b = s.recv(12); s.sendall(b'RFB 003.003\n'); sec = int.from_bytes(s.recv(4), 'big'); s.close(); print('[+] RFB Handshake verified on 127.0.0.1:5900:', b, 'sec_type:', sec); assert sec == 1"
           
-          # Configure XRDP 0.10.1 with fork=true & disabled_encodings_mask=1 (prevents xrdp 0.10.1 EXTENDED_DESKTOP_SIZE SIGSEGV)
-          sudo systemctl stop xrdp 2>/dev/null || true
+          # Configure native Xorg + xorgxrdp + fullscreen TigerVNC viewer (100% bypasses xrdp libvnc.so black-screen bug)
+          echo "runner:Fazah@123" | sudo chpasswd
+          sudo adduser xrdp ssl-cert 2>/dev/null || true
+          sudo adduser runner ssl-cert 2>/dev/null || true
+          
+          cat << 'EOF' | sed 's/^[ \t]*//' | sudo tee /etc/xrdp/startwm.sh > /dev/null
+          #!/bin/bash
+          unset DBUS_SESSION_BUS_ADDRESS
+          unset XDG_RUNTIME_DIR
+          openbox &
+          sleep 0.5
+          while true; do
+            xtigervncviewer -FullScreen -Shared -RemoteResize=1 127.0.0.1:0 2>/tmp/vncviewer.log || true
+            sleep 1
+          done
+          EOF
+          sudo chmod +x /etc/xrdp/startwm.sh
+          cp /etc/xrdp/startwm.sh /home/runner/.xsession
+          chmod +x /home/runner/.xsession
+          sudo chown runner:runner /home/runner/.xsession
+          
+          sudo systemctl stop xrdp xrdp-sesman 2>/dev/null || true
           cat << 'EOF' | sed 's/^[ \t]*//' | sudo tee /etc/xrdp/xrdp.ini > /dev/null
           [Globals]
           ini_version=1
@@ -788,9 +819,13 @@ jobs:
           use_fastpath=both
           max_bpp=32
           new_cursors=true
-          crypt_level=none
-          security_layer=rdp
-          autorun=HorusOS-Desktop
+          security_layer=negotiate
+          crypt_level=high
+          certificate=
+          key_file=
+          ssl_protocols=TLSv1.2, TLSv1.3
+          autorun=Xorg
+          hidelogwindow=true
 
           [Logging]
           LogFile=xrdp.log
@@ -803,16 +838,17 @@ jobs:
           drdynvc=true
           cliprdr=true
 
-          [HorusOS-Desktop]
-          name=HorusOS-Desktop
-          lib=libvnc.so
-          ip=::1
-          port=5900
-          username=na
-          password=
-          disabled_encodings_mask=1
+          [Xorg]
+          name=Xorg
+          lib=libxup.so
+          username=runner
+          password=Fazah@123
+          ip=127.0.0.1
+          port=-1
+          code=20
           EOF
           
+          sudo systemctl restart xrdp-sesman || true
           sudo systemctl restart xrdp || sudo service xrdp restart || true
           
           # Expose via standard Remote Desktop (RDP Port 3389)
